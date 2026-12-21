@@ -1,13 +1,73 @@
+# Demo: one client, one XDP load balancer, three backends on one L2 network.
+#
+#   client 172.28.0.2 ──► VIP 172.28.0.100 (owned by lb, 172.28.0.10)
+#                          │ XDP rewrites dst MAC, bounces frame out (XDP_TX)
+#                          ▼
+#                 backend1..3 172.28.0.11-13 (VIP on loopback)
+#                          │ reply straight to the client (DSR)
+#
+#   docker compose up -d --build --wait
+#   docker compose exec client curl -s http://172.28.0.100/
+#   docker compose exec lb lbctl stats
+#
+# eBPF runs in the (VM) kernel, so the lb container must be privileged.
+name: xdp-lb
+
+x-backend: &backend
+  image: xdp-lb:latest
+  cap_add: [NET_ADMIN]
+  sysctls:
+    # Never answer ARP for the VIP: only the load balancer may.
+    net.ipv4.conf.all.arp_ignore: "1"
+    net.ipv4.conf.all.arp_announce: "2"
+
 services:
-  ebpf-lab:
-    image: ubuntu:22.04
-    container_name: ebpf-lab
+  lb:
+    build: .
+    image: xdp-lb:latest
     privileged: true
-    stdin_open: true
-    tty: true
+    environment:
+      VIP: 172.28.0.100
+      PORT: "80"
+      PROTO: tcp
+      BACKENDS: 172.28.0.11 172.28.0.12 172.28.0.13
+    command: ["/src/demo/lb-entrypoint.sh"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/lb-ready"]
+      interval: 1s
+      retries: 60
+    networks:
+      lbnet: { ipv4_address: 172.28.0.10 }
+    depends_on: [backend1, backend2, backend3]
 
-    volumes:
-      - ./ebpf:/workspace
+  backend1:
+    <<: *backend
+    command: ["sh", "-c", "ip addr add 172.28.0.100/32 dev lo && exec python3 /src/tests/backend_server.py backend1"]
+    networks:
+      lbnet: { ipv4_address: 172.28.0.11 }
 
-    command: tail -f /dev/null
+  backend2:
+    <<: *backend
+    command: ["sh", "-c", "ip addr add 172.28.0.100/32 dev lo && exec python3 /src/tests/backend_server.py backend2"]
+    networks:
+      lbnet: { ipv4_address: 172.28.0.12 }
 
+  backend3:
+    <<: *backend
+    command: ["sh", "-c", "ip addr add 172.28.0.100/32 dev lo && exec python3 /src/tests/backend_server.py backend3"]
+    networks:
+      lbnet: { ipv4_address: 172.28.0.13 }
+
+  client:
+    image: xdp-lb:latest
+    command: ["sleep", "infinity"]
+    networks:
+      lbnet: { ipv4_address: 172.28.0.2 }
+    depends_on:
+      lb: { condition: service_healthy }
+
+networks:
+  lbnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

@@ -1,85 +1,62 @@
 #!/usr/bin/env bash
+# Build and run the XDP load balancer demo, or its test suite, in Docker.
+#
+#   ./run-ebpf.sh          start the compose demo and send traffic through it
+#   ./run-ebpf.sh test     build and run all tests (unit, kernel, end-to-end)
+#   ./run-ebpf.sh down     stop and remove the demo
+#
+# Works on Linux and on macOS/Windows with Docker Desktop (eBPF then runs in
+# Docker's Linux VM kernel).
+set -euo pipefail
+cd "$(dirname "$0")"
 
-set -e
+VIP=172.28.0.100
+REQUESTS=${REQUESTS:-60}
 
-CONTAINER="ebpf-lab"
+banner() { printf '\n\033[1m=== %s ===\033[0m\n' "$*"; }
 
-echo "======================================"
-echo " Starting eBPF Docker Demo Environment"
-echo "======================================"
+docker info >/dev/null 2>&1 || { echo "Docker daemon is not running" >&2; exit 1; }
 
-# Start docker compose (container should use tail -f /dev/null)
-docker compose up -d
+case "${1:-demo}" in
+test)
+	banner "building image"
+	docker build -q -t xdp-lb:latest . >/dev/null
+	banner "running tests in a privileged container"
+	docker run --rm --privileged xdp-lb:latest make test
+	;;
+down)
+	docker compose down --remove-orphans
+	;;
+demo)
+	banner "building and starting: client, lb, backend1..3"
+	docker compose up -d --build --wait
 
-echo "Waiting for container to stabilize..."
-sleep 5
+	banner "load balancer configuration"
+	docker compose exec -T lb lbctl list
 
-# Ensure container is running
-if ! docker ps | grep -q "$CONTAINER"; then
-  echo "Container not running. Attempting restart..."
-  docker start $CONTAINER
-  sleep 3
-fi
+	banner "$REQUESTS HTTP requests from client to VIP $VIP"
+	docker compose exec -T client sh -c \
+		"for i in \$(seq $REQUESTS); do curl -s --max-time 2 http://$VIP/ || echo FAILED; done" \
+		| sort | uniq -c
 
-echo "======================================"
-echo " Installing eBPF Toolchain"
-echo "======================================"
+	banner "one keep-alive connection = one backend"
+	docker compose exec -T client curl -s "http://$VIP/" "http://$VIP/" "http://$VIP/"
 
-docker exec -it $CONTAINER bash -c "
-apt-get update &&
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
-clang llvm gcc make \
-iproute2 bpftool \
-libbpf-dev linux-tools-common linux-tools-generic \
-curl ca-certificates || true
-"
+	banner "XDP counters"
+	docker compose exec -T lb lbctl stats
 
-echo "======================================"
-echo " Mounting debugfs for eBPF logs"
-echo "======================================"
+	cat <<EOF
 
-docker exec -it $CONTAINER bash -c "
-mkdir -p /sys/kernel/debug &&
-mount -t debugfs none /sys/kernel/debug || true
-"
-
-echo "======================================"
-echo " Compiling eBPF Program"
-echo "======================================"
-
-docker exec -it $CONTAINER bash -c "
-cd /workspace &&
-clang -O2 -target bpf -c xdp_lb.c -o xdp_lb.o
-"
-
-echo "======================================"
-echo " Attaching XDP Program"
-echo "======================================"
-
-docker exec -it $CONTAINER bash -c "
-ip link set dev eth0 xdp off 2>/dev/null || true
-ip link set dev eth0 xdp obj /workspace/xdp_lb.o sec xdp
-"
-
-echo "======================================"
-echo " Verifying eBPF Program"
-echo "======================================"
-
-docker exec -it $CONTAINER bpftool prog show || true
-
-echo ""
-echo "======================================"
-echo " eBPF Demo Ready"
-echo "======================================"
-echo "Generate traffic from another terminal:"
-echo "  docker exec -it ebpf-lab ping 8.8.8.8"
-echo "  docker exec -it ebpf-lab curl google.com"
-echo ""
-echo "Streaming kernel logs below (Ctrl+C to stop)"
-echo "======================================"
-echo ""
-
-docker exec -it $CONTAINER bash -c "
-cat /sys/kernel/debug/tracing/trace_pipe
-"
-
+Try it yourself:
+  docker compose exec client curl -s http://$VIP/
+  docker compose exec lb lbctl list
+  docker compose exec lb lbctl backend del $VIP:80/tcp 172.28.0.12
+  docker compose exec lb lbctl backend add $VIP:80/tcp 172.28.0.12
+  ./run-ebpf.sh down
+EOF
+	;;
+*)
+	sed -n '2,9p' "$0"
+	exit 2
+	;;
+esac
